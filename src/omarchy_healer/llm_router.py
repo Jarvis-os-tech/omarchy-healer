@@ -1,4 +1,4 @@
-"""LangChain multi-provider router with Gemini -> NVIDIA NIM automatic failover."""
+"""LangChain multi-provider router with NVIDIA NIM -> Multiple NVIDIA NIM Fallbacks -> Heuristic automatic failover."""
 from __future__ import annotations
 
 import json
@@ -37,11 +37,10 @@ def extract_json_object(raw_text: str) -> dict[str, Any] | None:
 
 
 class LLMFallbackRouter:
-    """Routes LangChain prompts across NVIDIA NIM (Primary) -> Gemini (Fallback)."""
+    """Routes LangChain prompts across NVIDIA NIM (Primary) -> Multiple NVIDIA NIM Fallbacks -> Heuristic."""
     def __init__(
         self,
         config: HealerConfig,
-        *,
         custom_invokers: list[tuple[ProviderType, Any]] | None = None,
     ) -> None:
         self.config = config
@@ -52,6 +51,8 @@ class LLMFallbackRouter:
             return list(self._custom_invokers)
 
         models: list[tuple[ProviderType, Any]] = []
+        
+        # Primary NVIDIA NIM
         if self.config.has_nvidia_nim():
             try:
                 from langchain_openai import ChatOpenAI
@@ -60,7 +61,9 @@ class LLMFallbackRouter:
                     model=self.config.nvidia_model,
                     api_key=self.config.nvidia_api_key,
                     base_url=self.config.nvidia_base_url,
-                    temperature=0.1,
+                    temperature=0,
+                    max_tokens=500,
+                    top_p=1.0,
                     timeout=10,
                     max_retries=0,
                 )
@@ -68,21 +71,25 @@ class LLMFallbackRouter:
             except Exception as exc:
                 log.warning("Failed to initialize NVIDIA NIM ChatOpenAI: %s", exc)
 
-        if self.config.has_gemini():
-            try:
-                from langchain_google_genai import ChatGoogleGenerativeAI
+        # NVIDIA NIM Fallback models (multiple)
+        if self.config.nvidia_fallback_models:
+            for i, fallback_model in enumerate(self.config.nvidia_fallback_models):
+                try:
+                    from langchain_openai import ChatOpenAI
 
-                gemini_llm = ChatGoogleGenerativeAI(
-                    model=self.config.gemini_model,
-                    google_api_key=self.config.gemini_api_key,
-                    temperature=0.1,
-                    timeout=15,
-                    max_retries=0,
-                    thinking_budget=0,
-                )
-                models.append(("gemini", gemini_llm))
-            except Exception as exc:
-                log.warning("Failed to initialize ChatGoogleGenerativeAI: %s", exc)
+                    nvidia_fallback_llm = ChatOpenAI(
+                        model=fallback_model,
+                        api_key=self.config.nvidia_api_key,
+                        base_url=self.config.nvidia_base_url,
+                        temperature=0,
+                        max_tokens=500,
+                        top_p=1.0,
+                        timeout=10,
+                        max_retries=0,
+                    )
+                    models.append((f"nvidia_nim_fallback_{i+1}", nvidia_fallback_llm))
+                except Exception as exc:
+                    log.warning("Failed to initialize NVIDIA NIM Fallback %s: %s", fallback_model, exc)
 
         return models
 
@@ -93,27 +100,24 @@ class LLMFallbackRouter:
         user_prompt: str,
     ) -> tuple[dict[str, Any] | None, ProviderType | None, list[str]]:
         """Invoke the first healthy LangChain chat model and parse its JSON response."""
+        chain = self._build_chain()
         tried: list[str] = []
-        messages = [
-            SystemMessage(content=system_prompt),
-            HumanMessage(content=user_prompt),
-        ]
-        for provider_name, llm in self._build_chain():
+
+        for provider_name, model in chain:
             tried.append(provider_name)
             try:
-                response = llm.invoke(messages)
-                content = getattr(response, "content", "")
-                if isinstance(content, list):
-                    content = " ".join(
-                        str(part.get("text", part)) if isinstance(part, dict) else str(part)
-                        for part in content
-                    )
-                parsed = extract_json_object(str(content))
+                messages = [
+                    SystemMessage(content=system_prompt),
+                    HumanMessage(content=user_prompt),
+                ]
+                resp = model.invoke(messages)
+                if resp is None or resp.content is None:
+                    continue
+                parsed = extract_json_object(resp.content)
                 if parsed is not None:
                     return parsed, provider_name, tried
-                log.warning("Provider %s returned non-JSON response", provider_name)
             except Exception as exc:
-                log.warning("Provider %s invocation failed: %s", provider_name, exc)
+                log.warning("Provider %s failed: %s", provider_name, exc)
                 continue
 
         return None, None, tried

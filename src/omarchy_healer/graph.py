@@ -359,7 +359,7 @@ class OmarchyHealerOrchestrator:
 
     def _llm_diagnostician_available(self) -> bool:
         """True when the Diagnostician LLM chain has a configured provider to read tool output."""
-        return self.config.has_gemini() or self.config.has_nvidia_nim()
+        return self.config.has_nvidia_nim()
 
     @staticmethod
     def _prior_successful_playbook(symptom: SymptomEvent, prior: list[dict[str, Any]]) -> str:

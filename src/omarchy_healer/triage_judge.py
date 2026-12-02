@@ -57,8 +57,8 @@ class TriageJudge:
             except Exception as exc:
                 log.warning("Custom evaluator failed (%s); falling back.", exc)
 
-        # 2. Primary (NVIDIA NIM) & Fallback 1 (Gemini) via LangChain Router
-        if self.config.has_nvidia_nim() or self.config.has_gemini():
+        # 2. Primary (NVIDIA NIM) via LangChain Router
+        if self.config.has_nvidia_nim():
             try:
                 decision = self._eval_with_llm_fallback(symptom, tried)
                 if decision is not None:
